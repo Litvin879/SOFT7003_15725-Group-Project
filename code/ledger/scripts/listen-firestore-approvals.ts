@@ -1,3 +1,4 @@
+import { randomInt } from "node:crypto";
 import { applicationDefault, initializeApp } from "firebase-admin/app";
 import { getFirestore, Timestamp } from "firebase-admin/firestore";
 import type { DocumentData } from "firebase-admin/firestore";
@@ -26,6 +27,75 @@ const registry = await viem.getContractAt("LoanNoteRegistry", contractAddress as
 
 if (!(await client.getCode({ address: registry.address }))) {
   throw new Error("Deploy LoanNoteRegistry on the running Hardhat node first.");
+}
+
+// No I, O, 0 or 1, to make references easier to read aloud and copy.
+const referenceAlphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+
+function generateBorrowerPublicId() {
+  const characters = Array.from({ length: 12 }, () =>
+    referenceAlphabet[randomInt(referenceAlphabet.length)]
+  ).join("");
+  return `BOR-${characters.slice(0, 4)}-${characters.slice(4, 8)}-${characters.slice(8)}`;
+}
+
+function savedPublicId(value: unknown, location: string): string | undefined {
+  if (value === undefined || value === null) return undefined;
+  // Also accept existing demo references; never silently replace one.
+  if (typeof value !== "string" || !/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(value)) {
+    throw new Error(`Invalid borrowerPublicId at ${location}. Check the existing reference.`);
+  }
+  return value;
+}
+
+async function ensureBorrowerPublicId() {
+  const result = await database.runTransaction(async (transaction) => {
+    const loan = (await transaction.get(application)).data();
+    if (!loan) throw new Error(`Application not found: ${application.path}`);
+
+    // Existing attempts may already refer to an on-chain note. Leave them intact.
+    if (loan.loanNoteTransactionHash || loan.status === approvedStatus || loan.approvalLedger) return;
+
+    const borrowerId = loan.borrowerID;
+    if (typeof borrowerId !== "string" || !borrowerId || borrowerId.includes("/") ||
+        borrowerId === "." || borrowerId === "..") {
+      throw new Error("The application needs a valid borrowerID (the borrower's Firebase UID).");
+    }
+
+    const borrowerProfile = database.collection("users").doc(borrowerId);
+    const profile = await transaction.get(borrowerProfile);
+    if (!profile.exists || profile.get("role") !== "Borrower") {
+      throw new Error("The application's borrowerID must identify an existing Borrower profile.");
+    }
+
+    const profileId = savedPublicId(profile.get("borrowerPublicId"), "the borrower profile");
+    const applicationPublicId = savedPublicId(loan.borrowerPublicId, application.path);
+    if (profileId && applicationPublicId && profileId !== applicationPublicId) {
+      throw new Error("The application and borrower profile have different public references. Check them before approval.");
+    }
+
+    const existingId = profileId ?? applicationPublicId;
+    // Registry documents are backend-only: the supplied rules grant no client access.
+    // Reading before creating a reservation makes concurrent allocation safe.
+    for (let attempt = 0; attempt < 10; attempt++) {
+      const publicId = existingId ?? generateBorrowerPublicId();
+      const reservation = database.collection("borrowerPublicIds").doc(publicId);
+      const reserved = await transaction.get(reservation);
+      if (reserved.exists && reserved.get("borrowerID") !== borrowerId) {
+        if (existingId) throw new Error("This public reference is already reserved for a different borrower.");
+        continue;
+      }
+
+      // All reads precede writes. Firestore retries if these documents change.
+      if (!reserved.exists) transaction.create(reservation, { borrowerID: borrowerId });
+      if (!profileId) transaction.update(borrowerProfile, { borrowerPublicId: publicId });
+      if (!applicationPublicId) transaction.update(application, { borrowerPublicId: publicId });
+      return { publicId, changed: !profileId || !applicationPublicId || !reserved.exists };
+    }
+    throw new Error("Could not allocate an unused borrower reference. Restart the listener to try again.");
+  });
+
+  if (result?.changed) console.log("Borrower public reference ready:", result.publicId, application.path);
 }
 
 function readLoanDetails(loan: DocumentData) {
@@ -94,7 +164,7 @@ async function claimApproval() {
 }
 
 async function processApproval() {
-    const approval = await claimApproval();
+  const approval = await claimApproval();
   if (!approval) return;
 
   const [principal, apr, months, borrower] = approval.details;
@@ -156,17 +226,24 @@ async function processApproval() {
 }
 
 let processing = false;
+let pending = false;
 console.log("Listening for approval requests on:", application.path);
-application.onSnapshot(async (snapshot) => {
-  const loan = snapshot.data();
-  if (processing || !loan?.approvalRequestedBy || !loan.approvalRequestedAt ||
-      loan.loanNoteTransactionHash || loan.status === approvedStatus) return;
-
+console.log("Missing borrower public references will be filled automatically for this application.");
+application.onSnapshot(async () => {
+  // Keep an approval arriving during reference creation queued for processing.
+  pending = true;
+  if (processing) return;
   processing = true;
   try {
-    await processApproval();
-  } catch (error) {
-    console.error("Could not process approval for", application.path, error);
+    while (pending) {
+      pending = false;
+      try {
+        await ensureBorrowerPublicId();
+        await processApproval();
+      } catch (error) {
+        console.error("Could not prepare or process approval for", application.path, error);
+      }
+    }
   } finally {
     processing = false;
   }
