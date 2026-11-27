@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
-import { canonicalJson, generateAuditHash } from "./audit-hash.ts";
-import type { AuditInput } from "./audit-hash.ts";
+import { canonicalJson, generateAuditHash } from "./audit-hash.js";
+import type { AuditInput } from "./audit-hash.js";
 
 // TEST FIXTURE ONLY. This is not Thomas's agreed credit memo schema.
 // No Firebase reads/writes, blockchain transactions or approval actions occur.
