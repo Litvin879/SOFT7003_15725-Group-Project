@@ -34,8 +34,6 @@ app = FastAPI(
 coordinator = AssessmentCoordinator()
 
 
-# Property details received from the mobile application.
-
 class PropertyDetails(BaseModel):
     town: str = Field(min_length=1, max_length=100)
     county: str = Field(min_length=1, max_length=100)
@@ -44,6 +42,7 @@ class PropertyDetails(BaseModel):
     property_type: Literal[
         "detached_house",
         "semi_detached_house",
+        "semi_detached",
         "terraced_house",
         "apartment",
         "bungalow",
@@ -60,7 +59,8 @@ class PropertyDetails(BaseModel):
         gt=0,
     )
 
-    asking_price_eur: float = Field(
+    asking_price_eur: float | None = Field(
+        default=None,
         alias="askingPriceEuro",
         gt=0,
     )
@@ -70,8 +70,6 @@ class PropertyDetails(BaseModel):
     def normalize_ber(cls, value: str) -> str:
         return value.strip().upper()
 
-
-# Financial details received from the mobile application.
 
 class FinancialDetails(BaseModel):
     annual_gross_income: float = Field(
@@ -95,18 +93,24 @@ class FinancialDetails(BaseModel):
         le=40,
     )
 
-    principal_eur: float = Field(
+    # Missing principal is calculated by the coordinator
+    # using the demonstration valuation and deposit.
+    principal_eur: float | None = Field(
+        default=None,
         alias="principalEuro",
         gt=0,
     )
 
+    # Demonstration default, not a verified applicant APR.
     mortgage_interest_rate_percent: float = Field(
-        alias="mortgageInterestRatePercent",
+        default=4.1,
+        alias="APR(%)",
         ge=0,
         le=30,
     )
 
     first_time_buyer: bool = Field(
+        default=False,
         alias="firstTimeBuyer",
     )
 
@@ -179,8 +183,6 @@ def assess_application(request: AssessmentRequest):
 
     document = snapshot.to_dict() or {}
 
-    # Validate property and financial details.
-
     try:
         property_details = PropertyDetails.model_validate(
             document.get("propertyDetails", {})
@@ -202,8 +204,6 @@ def assess_application(request: AssessmentRequest):
             },
         ) from exc
 
-    # Convert mobile data into the field names expected by the agents.
-
     property_data = property_details.model_dump()
 
     property_data["location"] = (
@@ -213,11 +213,15 @@ def assess_application(request: AssessmentRequest):
 
     finance_data = financial_details.model_dump()
 
+    # Track whether APR was supplied in the original application.
+    finance_data["_mortgage_interest_rate_is_demo_assumption"] = (
+        "mortgage_interest_rate_percent"
+        not in financial_details.model_fields_set
+    )
+
     finance_data["annual_debt_repayments"] = (
         finance_data["monthly_debt_repayments"] * 12
     )
-
-    # Run all four AI agents.
 
     try:
         assessment = coordinator.run(
@@ -225,7 +229,7 @@ def assess_application(request: AssessmentRequest):
             finance_data,
         )
 
-    except (ValueError, KeyError) as exc:
+    except (ValueError, KeyError, TypeError) as exc:
         logger.exception("AI assessment input error")
 
         raise HTTPException(
@@ -237,9 +241,6 @@ def assess_application(request: AssessmentRequest):
         **assessment,
         "assessmentDate": datetime.now(timezone.utc).isoformat(),
     }
-
-    # Update only the AI assessment and application status.
-    # Existing property and financial details remain untouched.
 
     try:
         document_ref.update({

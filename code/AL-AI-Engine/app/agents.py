@@ -75,15 +75,73 @@ class AssessmentCoordinator:
         finances: dict[str, Any],
     ) -> dict[str, Any]:
 
+        # Run the valuation agent first.
         valuation = self.valuation_agent.run(property_details)
-        affordability = self.affordability_agent.run(finances)
 
+        # Work on a copy so the original input is not modified.
+        finances = dict(finances)
+
+        demo_assumptions = {}
+
+        # Calculate a demonstration mortgage principal if missing.
+        if finances.get("principal_eur") is None:
+            deposit = float(finances["deposit_eur"])
+
+            calculated_principal = (
+                valuation.estimated_value_eur - deposit
+            )
+
+            if calculated_principal <= 0:
+                raise ValueError(
+                    "The deposit must be lower than the demonstration "
+                    "property valuation to calculate a mortgage principal."
+                )
+
+            finances["principal_eur"] = calculated_principal
+
+            demo_assumptions["principal_eur"] = {
+                "value": round(calculated_principal, 2),
+                "source": "Calculated from demo valuation minus deposit",
+                "is_demo_assumption": True,
+            }
+        else:
+            demo_assumptions["principal_eur"] = {
+                "value": round(float(finances["principal_eur"]), 2),
+                "source": "Firestore application data",
+                "is_demo_assumption": False,
+            }
+
+        # Record whether the interest rate was supplied or assumed.
+        if (
+            finances.get("_mortgage_interest_rate_is_demo_assumption", False)
+            or finances.get("mortgage_interest_rate_percent") is None
+        ):
+            if finances.get("mortgage_interest_rate_percent") is None:
+                finances["mortgage_interest_rate_percent"] = 4.1
+
+            demo_assumptions["interest_rate_percent"] = {
+                "value": float(finances["mortgage_interest_rate_percent"]),
+                "source": "Default demonstration interest rate",
+                "is_demo_assumption": True,
+            }
+        else:
+            demo_assumptions["interest_rate_percent"] = {
+                "value": float(finances["mortgage_interest_rate_percent"]),
+                "source": "Firestore application data",
+                "is_demo_assumption": False,
+            }
+
+        # Run the Affordability and Market & Macro Agents.
+        affordability = self.affordability_agent.run(finances)
         market_macro = self.market_macro_agent.run(finances)
 
+        # Pass both agents' results into the Underwriting Strategist.
         underwriting = self.underwriting_agent.run(
             property_details=property_details,
             finances=finances,
             estimated_value_eur=valuation.estimated_value_eur,
+            affordability_result=affordability,
+            market_macro_result=market_macro,
         )
 
         agents = [
@@ -121,5 +179,6 @@ class AssessmentCoordinator:
             "underwriting": underwriting,
             "recommendation": underwriting["recommendation"],
             "riskTier": underwriting["riskTier"],
+            "demo_assumptions": demo_assumptions,
             "agents": agents,
         }
