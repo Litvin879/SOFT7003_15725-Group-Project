@@ -150,7 +150,7 @@ def health():
 
 @app.post("/applications/assess")
 def assess_application(request: AssessmentRequest):
-    """Read a mobile application, assess it, and update the same document."""
+    """Assess an application and save its result and audit history."""
 
     try:
         db = get_firestore_client()
@@ -237,28 +237,79 @@ def assess_application(request: AssessmentRequest):
             detail=f"Could not calculate assessment: {str(exc)}",
         ) from exc
 
+    assessment_date = datetime.now(timezone.utc).isoformat()
+
     ai_assessment = {
         **assessment,
-        "assessmentDate": datetime.now(timezone.utc).isoformat(),
+        "assessmentDate": assessment_date,
+    }
+
+    # Exclude internal processing flags from the stored input snapshot.
+    audit_financial_data = {
+        key: value
+        for key, value in finance_data.items()
+        if not key.startswith("_")
+    }
+
+    # Create a new audit document for every assessment.
+    audit_ref = (
+        document_ref
+        .collection("assessmentAudit")
+        .document()
+    )
+
+    audit_record = {
+        "recordType": "assessment_audit",
+        "schemaVersion": 1,
+        "applicationId": request.application_id,
+        "assessmentDate": assessment_date,
+        "inputSnapshot": {
+            # Original application values as read from Firestore.
+            "propertyDetails": document.get("propertyDetails", {}),
+            "financialDetails": document.get("financialDetails", {}),
+
+            # Normalized values actually passed to the agents.
+            "normalizedPropertyDetails": property_data,
+            "normalizedFinancialDetails": audit_financial_data,
+        },
+        # Includes affordability, market stress and underwriting results.
+        "assessmentSnapshot": ai_assessment,
+        "status": "AI Deliberated",
     }
 
     try:
-        document_ref.update({
-            "aiAssessment": ai_assessment,
-            "status": "AI Deliberated",
-        })
+        # Save the audit record and update the latest assessment together.
+        batch = db.batch()
+
+        batch.set(audit_ref, audit_record)
+
+        batch.update(
+            document_ref,
+            {
+                "aiAssessment": ai_assessment,
+                "status": "AI Deliberated",
+            },
+        )
+
+        batch.commit()
 
     except Exception as exc:
-        logger.exception("Firebase assessment update failed")
+        logger.exception(
+            "Firebase assessment and audit history save failed"
+        )
 
         raise HTTPException(
             status_code=503,
-            detail="Assessment calculated, but saving to Firebase failed.",
+            detail=(
+                "Assessment calculated, but saving the assessment "
+                "and audit history to Firebase failed."
+            ),
         ) from exc
 
     return {
         "application_id": request.application_id,
         "aiAssessment": ai_assessment,
+        "audit_record_id": audit_ref.id,
         "saved_to_firebase": True,
     }
 
@@ -296,3 +347,73 @@ def get_application(application_id: str):
         )
 
     return snapshot.to_dict()
+
+
+@app.get("/applications/{application_id}/assessment-audit")
+def get_assessment_audit(application_id: str):
+    """Retrieve the historical assessment audit records for an application."""
+
+    application_id = application_id.strip()
+
+    if not application_id or "/" in application_id:
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid Firestore application document ID.",
+        )
+
+    try:
+        db = get_firestore_client()
+
+        collection = os.getenv(
+            "FIRESTORE_COLLECTION",
+            "application",
+        )
+
+        document_ref = (
+            db.collection(collection)
+            .document(application_id)
+        )
+
+        application_snapshot = document_ref.get()
+
+        if not application_snapshot.exists:
+            raise HTTPException(
+                status_code=404,
+                detail="Application not found.",
+            )
+
+        audit_documents = (
+            document_ref
+            .collection("assessmentAudit")
+            .stream()
+        )
+
+        audit_records = []
+
+        for audit_document in audit_documents:
+            record = audit_document.to_dict() or {}
+            record["audit_record_id"] = audit_document.id
+            audit_records.append(record)
+
+        # Newest assessment first.
+        audit_records.sort(
+            key=lambda record: record.get("assessmentDate", ""),
+            reverse=True,
+        )
+
+        return {
+            "application_id": application_id,
+            "total_records": len(audit_records),
+            "audit_records": audit_records,
+        }
+
+    except HTTPException:
+        raise
+
+    except Exception as exc:
+        logger.exception("Firebase assessment audit retrieval failed")
+
+        raise HTTPException(
+            status_code=503,
+            detail="Could not retrieve assessment audit history from Firebase.",
+        ) from exc

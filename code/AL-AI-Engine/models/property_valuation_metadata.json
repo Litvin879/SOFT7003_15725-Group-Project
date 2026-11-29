@@ -1,0 +1,29 @@
+{
+  "model_name": "Irish Property Listings Random Forest Baseline",
+  "model_type": "RandomForestRegressor",
+  "dataset": "Ireland House Properties Dataset 2024 (Daft.ie listings)",
+  "target": "Advertised listing price in EUR, not completed sale price",
+  "feature_columns": [
+    "bedrooms",
+    "bathrooms",
+    "floor_area",
+    "latitude",
+    "longitude",
+    "ber",
+    "county",
+    "area",
+    "property_type"
+  ],
+  "source_rows": 14289,
+  "cleaned_rows": 10265,
+  "training_rows": 8212,
+  "test_rows": 2053,
+  "mae_eur": 96335.73697461076,
+  "r2": 0.7385913200195109,
+  "trained_at_utc": "2026-11-29T17:40:44.972079+00:00",
+  "limitations": [
+    "Predictions estimate advertised listing prices, not confirmed sale prices.",
+    "Performance is a baseline and must be reviewed before production use.",
+    "Dataset coverage and representativeness may vary by location and property type."
+  ]
+}
